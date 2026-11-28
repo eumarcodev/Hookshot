@@ -6,7 +6,7 @@ a broken variant: a rule set where nothing matches must leave everything unclass
 
     python -I -B tests/test_cpu_report.py
 """
-import importlib, json, os, re, subprocess, sys, tempfile
+import importlib, json, os, re, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -100,6 +100,109 @@ def run(tmp, cats_text=None, extra=(), candidates=None, guest=True, samples=None
         raise SystemExit("cpu_report.py failed:\n" + r.stdout + r.stderr)
     return out.read_text(encoding="utf-8")
 
+# (the Linux build: lld's ELF maps, hookshot.map and hookshot_vk.so.map, both linked at 0, C++ names mangled; offsets as a
+# sample gives them)
+ELF_EXE_MAP = """             VMA              LMA     Size Align Out     In      Symbol
+             2e0              2e0       1c     1 .interp
+             2e0              2e0       1c     1         <internal>:(.interp)
+            1000             1000     6000    16 .text
+            1000             1000     1000    16         /w/sa/build/obj/code_hot_1.o:(.text)
+            1000             1000      100     1                 f_80001000
+            2000             2000     1000    16         /w/sa/build/obj/code_010.o:(.text)
+            2000             2000      100     1                 f_80900000
+            3000             3000     1000    16         /w/sa/build/obj/host_nn_os_sync.o:(.text)
+            3000             3000       27     1                 imp__ZN2nn2os9LockMutexEPNS0_9MutexTypeE
+            4000             4000     1000    16         /w/sa/build/obj/a64_rt.o:(.text)
+            4000             4000       40     1                 a64_lookup
+            5000             5000     1000    16         /w/sa/build/obj/host_hos_thread.o:(.text)
+            5000             5000       40     1                 hos_cv_sleep.cold
+            6000             6000       20    16         /usr/lib/libstdc++.a(new_op.o):(.text._Znwm)
+            6000             6000       20     1                 _Znwm
+          900000           900000       10     8 .rodata
+          900000           900000       10     8         /w/sa/build/obj/code_010.o:(.rodata)
+          900000           900000       10     1                 not_code
+"""
+ELF_VK_MAP = """             VMA              LMA     Size Align Out     In      Symbol
+            1000             1000     3000    16 .text
+            1000             1000     1000    16         /w/sa/build/obj/vk_vk_draw.o:(.text)
+            1000             1000      200     1                 _ZN5mkwvk17build_descriptorsERKNS_4DrawEi
+            1400             1400      100     1                 _ZN5mkwvk12_GLOBAL__N_14stepEv
+            2000             2000     1000    16         /w/sa/build/obj/vk_vk_replay.o:(.text)
+            2000             2000      100     1                 _ZZN5mkwvk6replayEiENKUliE_clEi
+            3000             3000     1000    16         /w/sa/build/obj/vk_vk_memory.o:(.text)
+            3000             3000      100     1                 _ZN5mkwvk9FineScopeD2Ev
+"""
+# (a stand-in for libc.so.6: a wait it does not export, under an exported pthread_cond_wait, as libc's futex waits are)
+LIBC = "int not_a_wait(int x) { return x + 1; }\nint pthread_cond_wait(int x) { return not_a_wait(x) * 2; }\n" \
+       "int pthread_cond_clockwait(int x) { return not_a_wait(x) * 4; }\nint busy_copy(int x) { return x * 3; }\n"
+
+
+def linux(failures):
+    cc = os.environ.get("CC") or next((c for c in ("cc", "clang", "gcc") if shutil.which(c)), None)
+    rep = importlib.import_module("cpu_report")
+    with tempfile.TemporaryDirectory(prefix="cpu-report-linux-") as t:
+        tmp = Path(t)
+        maps = tmp / "maps"
+        maps.mkdir()
+        (maps / "hookshot.map").write_text(ELF_EXE_MAP, encoding="utf-8")
+        (maps / "hookshot_vk.so.map").write_text(ELF_VK_MAP, encoding="utf-8")
+        names = rep.Names(str(maps))
+        addrs, syms = names.syms["hookshot"]
+        if dict(zip([s for s, _ in syms], addrs)).get("imp__ZN2nn2os9LockMutexEPNS0_9MutexTypeE") != 0x3000 or \
+                any(s == "not_code" for s, _ in syms):
+            failures.append("load_elf_map: a .text symbol at its map address, no .rodata symbol: %r" % list(zip(addrs, syms)))
+        want = {"hookshot+1010": ("game", "code_hot_1.o"), "hookshot+3010": ("os/sync", "host_nn_os_sync.o"),
+                "hookshot+4010": ("runtime/indirect-calls", "a64_rt.o"), "hookshot+5010": ("os/sleep-and-timers", "host_hos_thread.o"),
+                "hookshot+6004": ("crt", "libstdc++.a:new_op.o"), "hookshot_vk.so+1010": ("render/descriptors", "vk_vk_draw.o"),
+                "hookshot_vk.so+3010": ("render/memory-and-mirrors", "vk_vk_memory.o")}
+        for frame, (cat, obj) in want.items():
+            got = names.of(frame)
+            if not got[3].startswith(cat) or got[1] != obj:
+                failures.append("Linux %s: category %s, object %s, got %r" % (frame, cat, obj, got))
+        if shutil.which("llvm-cxxfilt") or shutil.which("c++filt"):
+            for frame, key in (("hookshot_vk.so+1010", "mkwvk::build_descriptors"), ("hookshot_vk.so+1410", "mkwvk::step"),
+                               ("hookshot_vk.so+2010", "mkwvk::replay::lambda"), ("hookshot_vk.so+3010", "mkwvk::FineScope::~FineScope"),
+                               ("hookshot+5010", "hos_cv_sleep")):
+                if names.of(frame)[0] != key:
+                    failures.append("Linux %s should key as %s (as the Windows build's name does): %r" % (frame, key, names.of(frame)))
+        else:
+            print("skip: the demangled keys need llvm-cxxfilt or c++filt")
+        for sym, key in (("void mkwvk::foo<int>(std::vector<int, std::allocator<int> > const&) const", "mkwvk::foo"),
+                         ("mkwvk::Rec::operator==(mkwvk::Rec const&) const", "mkwvk::Rec::operator=="),
+                         ("mkwvk::(anonymous namespace)::wait(int) [clone .cold]", "mkwvk::wait")):
+            if rep.base_name(sym) != key:
+                failures.append("base_name(%r) should be %r: %r" % (sym, key, rep.base_name(sym)))
+        try:   # (a binary with no map: refused, not counted unnamed)
+            rep.Names(str(tmp / "nowhere")).of("hookshot+1010")
+            failures.append("a Linux frame with no map should be refused")
+        except SystemExit as e:
+            if "hookshot.map" not in str(e):
+                failures.append("the refusal should name the missing map: %s" % e)
+        if not cc or not shutil.which("nm") or os.name == "nt":
+            print("skip: the libc part needs a C compiler and nm")
+            return
+        (tmp / "libc.c").write_text(LIBC, encoding="utf-8")
+        subprocess.run([cc, "-O0", "-shared", "-fPIC", "-o", str(maps / "libc.so.6"), str(tmp / "libc.c")], check=True)
+        off = {}
+        for line in subprocess.run(["nm", "--defined-only", str(maps / "libc.so.6")], capture_output=True, text=True).stdout.splitlines():
+            p = line.split()
+            if len(p) == 3:
+                off[p[2]] = int(p[0], 16)
+        names = rep.Names(str(maps))
+        def of(*frames):
+            return [names.of(f) for f in frames]
+        # (blocked: the leaf an unexported inner function, named not_a_wait, under pthread_cond_wait, under our code)
+        if not names.blocked(of("libc.so.6+%x" % (off["not_a_wait"] + 2), "libc.so.6+%x" % (off["pthread_cond_wait"] + 2), "hookshot+5010")):
+            failures.append("Linux: a wait under libc's pthread_cond_wait should be blocked, not CPU time")
+        # (std::condition_variable::wait_for, libstdc++'s: pthread_cond_clockwait, the same wait with a clock)
+        if not names.blocked(of("libc.so.6+%x" % (off["not_a_wait"] + 2), "libc.so.6+%x" % (off["pthread_cond_clockwait"] + 2), "hookshot_vk.so+1010")):
+            failures.append("Linux: a wait under libc's pthread_cond_clockwait (condition_variable::wait_for) should be blocked")
+        # (controls: libc doing work under our code, and a wait's name only below our first frame, are CPU time)
+        if names.blocked(of("libc.so.6+%x" % (off["busy_copy"] + 2), "hookshot_vk.so+3010")):
+            failures.append("CONTROL: libc doing work (no wait in its frames) should be CPU time")
+        if names.blocked(of("hookshot+1010", "libc.so.6+%x" % (off["pthread_cond_wait"] + 2))):
+            failures.append("CONTROL: a leaf of ours should be CPU time whatever is below it")
+
 
 def row(md, label):
     for line in md.splitlines():
@@ -169,13 +272,6 @@ def main():
         pub = run(Path(t), guest=False, samples=SAMPLES + ["6 Thread_8000abcd|hookshot.exe+1010"])   # (an unnamed thread)
         if re.search(r"Thread_[0-9a-fA-F]{8}", pub) or "unnamed thread" not in pub:
             failures.append("without --guest-map an unnamed thread's guest entry address must not be printed")
-# (a Linux capture names hookshot / hookshot_vk.so, whose maps are not read: refused, even with Windows maps present)
-        try:
-            run(Path(t), samples=["0 sead::MainThread|hookshot+1010;hookshot+2020"])
-            failures.append("a Linux capture should be refused, not mislabelled")
-        except SystemExit as e:
-            if "Linux capture" not in str(e):
-                failures.append("a Linux capture failed for another reason: %s" % e)
         if re.search(r"f_[0-9a-fA-F]{8}", pub) or "game/main" in pub or not row(pub, "lifted game code"):
             failures.append("without --guest-map the report must print no guest address or subsystem, and one lifted row")
         if not row(pub.split("## By category: who executes it")[0], "game/lifted"):
@@ -217,6 +313,7 @@ def main():
             failures.append("measurement filter: %r should %sbe dropped" % (text, "" if measured else "not "))
     if rep.nn_name("imp__ZN2nn2os14WaitLightEventEPNS0_14LightEventTypeE") != "nn::os::WaitLightEvent":
         failures.append("nn_name does not demangle the HLE entry")
+    linux(failures)
     c = importlib.import_module("cpu_categories")
     for r in c.RULES:
         if len(r) != 4 or not isinstance(r[3], str):

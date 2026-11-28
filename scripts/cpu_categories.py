@@ -21,7 +21,7 @@ VK_MODULES = r"^(hookshot_vk\.dll|hookshot_vk\.so)$"
 
 # (system calls that wait: a sample whose leaf is one of these is blocked, not on the CPU. GdiDdDDIWaitForSynchronizationObject:
 # the driver's wait on a GPU fence from the CPU, under vkWaitSemaphores and vkWaitForFences)
-BLOCKING_SYSCALLS = r"^(Nt|Zw)(WaitFor|DelayExecution|RemoveIoCompletion|SignalAndWait|UserMsgWaitForMultipleObjects|UserGetMessage|ReadFile$|DeviceIoControlFile$|FsControlFile$|AlpcSendWaitReceivePort|GdiDdDDIWaitForSynchronizationObject)|^(futex|syscall|__futex|poll|epoll_wait|nanosleep|clock_nanosleep|pthread_cond_wait|pthread_cond_timedwait|sem_wait|read|recv)$"
+BLOCKING_SYSCALLS = r"^(Nt|Zw)(WaitFor|DelayExecution|RemoveIoCompletion|SignalAndWait|UserMsgWaitForMultipleObjects|UserGetMessage|ReadFile$|DeviceIoControlFile$|FsControlFile$|AlpcSendWaitReceivePort|GdiDdDDIWaitForSynchronizationObject)|^(futex|syscall|__futex|poll|ppoll|epoll_wait|epoll_pwait|select|pselect|nanosleep|clock_nanosleep|pthread_cond_wait|pthread_cond_timedwait|pthread_cond_clockwait|sem_wait|sem_timedwait|sem_clockwait|read|recv)$"
 
 RULES = [
     # ---- runtime helpers compiled into the lifted code's own objects: by name first, so they are not counted as game ----

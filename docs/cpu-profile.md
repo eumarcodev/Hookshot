@@ -1069,7 +1069,7 @@ Each row is priced from these runs: **cost** is the on-CPU time of every sample 
 
 ## Regenerating it
 
-1. **Build** the game from the commit to profile. Keep the linker maps (`hookshot.map`, `hookshot_vk.map`) of that exact build; the map's timestamp matches the binary's.
+1. **Build** the game from the commit to profile. Keep the linker maps of that exact build; the map's timestamp matches the binary's. Windows: `hookshot.map`, `hookshot_vk.map`. Linux: `hookshot.map`, `hookshot_vk.so.map`, which stay in `<work>/sa/build` only when the build ran with `HOOKSHOT_KEEP_BUILD_FILES=1`.
 2. **Capture each scene**, one game at a time, with these switches beside the scene's own:
    `HOS_FPS_MAX=240 HOS_FPS_LOG=1 HOS_WINDOW_SIZE=2560x720 HOS_ASPECT=3.5556 HOS_PRESENT_TRACE=<run>/presents.csv`
    - **Unsampled runs:** at least three; this is the *Measured without the sampler* table.
@@ -1095,7 +1095,7 @@ Each row is priced from these runs: **cost** is the on-CPU time of every sample 
        --into docs/cpu-profile.md --section <scene key>
    ```
 
-   `--readobj` names Windows' system DLL exports. The script reads Windows captures with lld-link maps only; a Linux capture (`hookshot`, `hookshot_vk.so`) is refused with a message, not mislabelled.
+   `--readobj` names Windows' system DLL exports. A Linux capture (`hookshot`, `hookshot_vk.so`) is read through lld's ELF maps, its C++ names demangled with `llvm-cxxfilt` or `c++filt`, and its system libraries (`libc.so.6`) are named from the libraries themselves with `nm`, so generate it on the PC that made the capture. A sample waits when one of libc's frames above Hookshot's is a blocking call, as libc's futex waits are inner functions it does not export. A capture naming a binary whose map is missing is refused with a message, not mislabelled.
 5. **Maintain the data files:**
    - When the report lists **unclassified** code, add a rule to `scripts/cpu_categories.py`.
    - When it lists functions **not yet described**, add a line to `scripts/cpu_functions.json`.

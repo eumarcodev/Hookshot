@@ -1,6 +1,6 @@
 """The CPU report: where the game's CPU time goes, by category, thread and function, from all-thread sampled runs.
 
-    python -I scripts/cpu_report.py <run folder>... --maps <folder with hookshot.map, hookshot_vk.map> --out report.md
+    python -I scripts/cpu_report.py <run folder>... --maps <folder with the build's linker maps> --out report.md
         [--csv <folder>] [--functions scripts/cpu_functions.json] [--readobj <llvm-readobj>] [--top 40] [--cover 0.9]
 
 A run folder holds the sampler's file (HOS_SAMPLE_ALL: `all.txt`, or `*_all.txt`), and, when the run was measured by
@@ -10,7 +10,13 @@ Without `load.json`, shares are still given as % of a core; "ms a frame" needs t
 Each line of the sampler's file is one thread at one instant: "<ms> <thread>|<frame>;<frame>;...", leaf first, each frame
 module+offset. A sample is on the CPU unless its leaf is a waiting system call (cpu_categories.BLOCKING_SYSCALLS); naming a
 system DLL's frames needs its exports, which --readobj (llvm-readobj) reads on Windows (without it, system leaves are counted
-as on the CPU and the report says so).
+as on the CPU and the report says so). On Linux a system library's frames (libc.so.6) are named from the library itself
+(nm), and a sample waits when any of the library's frames above Hookshot's is a blocking call: libc's futex waits are inner
+functions it does not export.
+
+The maps: the Windows build's hookshot.map and hookshot_vk.map (lld-link), or the Linux build's hookshot.map and
+hookshot_vk.so.map (lld's ELF map, its C++ names demangled with llvm-cxxfilt or c++filt). A Linux build keeps them in
+<work>/sa/build only with HOOKSHOT_KEEP_BUILD_FILES=1; a capture naming a binary whose map is missing is refused.
 
 Two views of each on-CPU sample:
   self   the category of the leaf frame: who executes the instructions;
@@ -42,13 +48,102 @@ def load_map(path):
             m = MAP_LINE.match(line)
             if m:
                 obj = re.sub(r"^.*[\\/]", "", m.group(3))
-                # (host/hos.h's HLE: a body not inlined into its imp_<sym> entry is hle_<sym>; it is the same function)
-                sym = "imp_" + m.group(1)[4:] if m.group(1).startswith("hle_") else m.group(1)
-                rows.append((int(m.group(2), 16), sym, obj))
+                rows.append((int(m.group(2), 16), hle_entry(m.group(1)), obj))
     if base is None:
         base = BASES.get(os.path.splitext(path)[1].replace(".map", ""), 0x140000000)
     rows.sort()
     return [r[0] - base for r in rows], [(r[1], r[2]) for r in rows]
+
+
+def hle_entry(sym):
+    """host/hos.h's HLE: a body not inlined into its imp_<sym> entry is hle_<sym>; it is the same function"""
+    return "imp_" + sym[4:] if sym.startswith("hle_") else sym
+
+
+# (lld's ELF map, -Map=: VMA, LMA, size, alignment, then an output section, an input section (8 more spaces: its object) or a
+# symbol (16 more spaces) of that input section)
+ELF_MAP_LINE = re.compile(r"^\s*([0-9a-f]+)\s+[0-9a-f]+\s+[0-9a-f]+\s+\d+ ( *)(\S.*?)\s*$")
+CLONE = re.compile(r"\.(cold|part\.\d+|isra\.\d+|constprop\.\d+|llvm\.\d+)+$")   # (a function's split or specialised copy)
+
+
+def elf_object(text):
+    """'<dir>/obj/host_nn_os_sync.o:(.text)' -> host_nn_os_sync.o; an archive's member '<dir>/libstdc++.a(new_op.o):(...)'
+    -> libstdc++.a:new_op.o, as lld-link writes a library's member, so the same rules match both"""
+    path = text.rsplit(":(", 1)[0]
+    m = re.match(r"^(.*)\(([^()]+)\)$", path)
+    if m:
+        return os.path.basename(m.group(1)) + ":" + m.group(2)
+    return os.path.basename(path)
+
+
+def load_elf_map(path):
+    """(offsets from the load address, [(symbol, object)]) from lld's ELF map of the Linux build (hookshot.map,
+    hookshot_vk.so.map). Both binaries are position-independent and linked at 0, so a symbol's address in the map is the
+    offset a sample gives (host/posix/prof.c: module+offset from dladdr's load base). Itanium C++ names are demangled
+    (llvm-cxxfilt or c++filt), so base_name gives the same keys as the Windows build's MSVC names"""
+    rows, section, obj = [], "", ""
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            m = ELF_MAP_LINE.match(line)
+            if not m:
+                continue
+            depth, text = len(m.group(2)), m.group(3)
+            if depth == 0:
+                section = text
+            elif depth == 8:
+                obj = elf_object(text)
+            elif depth == 16 and section.startswith(".text"):
+                rows.append((int(m.group(1), 16), hle_entry(CLONE.sub("", text)), obj))
+    rows.sort()
+    names = demangle([r[1] for r in rows])
+    return [r[0] for r in rows], [(names.get(r[1], r[1]), r[2]) for r in rows]
+
+
+def demangle(syms):
+    """{mangled: demangled} for the Itanium names among syms (_Z...); {} without a demangler"""
+    todo = sorted({s for s in syms if s.startswith("_Z")})
+    for tool in ("llvm-cxxfilt", "c++filt"):
+        if not todo:
+            return {}
+        try:
+            out = subprocess.run([tool], input="\n".join(todo) + "\n", capture_output=True, text=True, timeout=300).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        got = out.splitlines()
+        if len(got) == len(todo):
+            return dict(zip(todo, got))
+    return {}
+
+
+def itanium_base(sym):
+    """A demangled Itanium name as base_name keys MSVC's: namespace::name, without the return type, parameters, template
+    arguments, cv-qualifiers and the anonymous namespace; a lambda as <enclosing function>::lambda"""
+    s = re.sub(r" \[clone [^\]]*\]", "", sym).replace("(anonymous namespace)::", "")
+    s = re.sub(r"::operator\(\)\(.*$", "", s)   # (a lambda's call operator: the lambda is the function)
+    # (llvm-cxxfilt writes a lambda 'lambda'(int) and an unnamed type 'unnamed', c++filt {lambda(int)#1} and {unnamed type#1})
+    s = re.sub(r"'(lambda|unnamed)\d*'(\([^()]*\))?", lambda m: "{%s}" % m.group(1), s)
+    if "operator" in s:   # (other operators' own brackets are not a nesting: their name up to the parameters)
+        m = re.match(r"^(?:.* )?((?:[\w~]+::)*operator\s*\S+?)\(", s)
+        return m.group(1) if m else s
+    out, depth, inner = [], 0, []
+    for ch in s:
+        if ch in "<({[":
+            depth += 1
+            if depth == 1:
+                inner = [ch]
+                continue
+        elif ch in ">)}]":
+            depth -= 1
+            if depth == 0:
+                if ch == "}":
+                    out.append("lambda" if "".join(inner).startswith("{lambda") else "unnamed")
+                continue
+        if depth:
+            inner.append(ch)
+        else:
+            out.append(ch)
+    words = [w for w in "".join(out).split() if w not in ("const", "volatile", "&", "&&", "noexcept")]
+    return words[-1] if words else sym
 
 
 def base_name(sym):
@@ -69,6 +164,8 @@ def base_name(sym):
         if m:
             scopes = [p for p in m.group(2).split("@") if p and not p.startswith("?A0x") and not p.startswith("?")]
             return "::".join(list(reversed(scopes)) + [m.group(1)])
+    if "(" in sym or "::" in sym:   # (the Linux build's C++, demangled by load_elf_map)
+        return itanium_base(sym)
     return sym
 
 
@@ -85,6 +182,49 @@ def load_exports(readobj, dll):
     return [r[0] for r in rows], [(r[1], dll) for r in rows]
 
 
+def find_shared_object(name, maps_dir):
+    """A system library a Linux sample names by its file name (libc.so.6): a copy in the maps folder, else the one the
+    dynamic linker finds (ldconfig's cache), else the usual folders. The capture's own PC: its library is the one that ran"""
+    local = os.path.join(maps_dir, name)
+    if os.path.isfile(local):
+        return local
+    try:
+        out = subprocess.run(["ldconfig", "-p"], capture_output=True, text=True, timeout=60).stdout
+        for line in out.splitlines():
+            parts = line.strip().split(" => ")
+            if len(parts) == 2 and parts[0].split(" ")[0] == name and "x86-64" in parts[0] and os.path.isfile(parts[1]):
+                return parts[1]
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    for d in ("/usr/lib", "/usr/lib64", "/lib64", "/lib/x86_64-linux-gnu", "/usr/lib/x86_64-linux-gnu"):
+        if os.path.isfile(os.path.join(d, name)):
+            return os.path.join(d, name)
+    return None
+
+
+def load_so_exports(name, maps_dir):
+    """A system shared object's functions by their offset from its load address (nm, its symbol table and else its
+    dynamic one, version suffixes cut: syscall@@GLIBC_2.2.5 -> syscall); ([], []) when it cannot be read. As with a DLL's
+    exports, a function the library does not export is named after the nearest one before it"""
+    path = find_shared_object(name, maps_dir)
+    if not path:
+        return [], []
+    rows = []
+    for flags in ([], ["-D"]):
+        try:
+            out = subprocess.run(["nm", "--defined-only"] + flags + [path], capture_output=True, text=True, timeout=120).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            return [], []
+        for line in out.splitlines():
+            parts = line.split(" ", 2)
+            if len(parts) == 3 and parts[1] in "tTwWiI" and parts[0]:
+                rows.append((int(parts[0], 16), parts[2].split("@")[0]))
+        if rows:
+            break
+    rows.sort()
+    return [r[0] for r in rows], [(r[1], name) for r in rows]
+
+
 LIFTED = "lifted game code"   # (all lifted functions as one row: per-function game rows are game-derived and stay local)
 
 
@@ -98,6 +238,10 @@ class Names:
             p = os.path.join(maps_dir, mp)
             if os.path.exists(p):
                 self.syms[mod] = load_map(p)
+        for mod in ("hookshot", "hookshot_vk.so"):   # (the Linux build: lld's ELF maps, <binary>.map; both builds name the
+            p = os.path.join(maps_dir, mod + ".map")   # game's hookshot.map, so a map of the other format reads as empty)
+            if os.path.exists(p):
+                self.syms[mod] = load_elf_map(p)
         self.readobj = readobj
         self.maps_dir = maps_dir
         self.cache = {}
@@ -116,11 +260,17 @@ class Names:
         r = self.cache.get(frame)
         if r is None:
             mod, _, off = frame.rpartition("+")
-            if mod in ("hookshot", "hookshot_vk.so"):   # (a Linux capture: its ELF maps are not read, so do not mislabel it)
-                raise SystemExit("a Linux capture (%s): cpu_report.py reads Windows captures with lld-link maps only" % mod)
+            if mod in OUR_MODULES and not self.syms.get(mod, ((),))[0]:   # (a binary with no map here: refused, not counted unnamed)
+                raise SystemExit("frames of %s but no %s in --maps (the Windows build's hookshot.map / hookshot_vk.map, the "
+                                 "Linux build's hookshot.map / hookshot_vk.so.map)" % (mod, MAP_OF[mod]))
             if mod not in self.syms and self.system.search(mod):
                 local = os.path.join(self.maps_dir, mod + ".map")
-                self.syms[mod] = load_map(local) if os.path.exists(local) else load_exports(self.readobj, mod)
+                if os.path.exists(local):
+                    self.syms[mod] = load_map(local)
+                elif re.search(r"\.so(\.|$)", mod):   # (Linux: libc.so.6 and the others, from the library itself)
+                    self.syms[mod] = load_so_exports(mod, self.maps_dir)
+                else:
+                    self.syms[mod] = load_exports(self.readobj, mod)
                 self.system_named |= bool(self.syms[mod][0])
             sym, obj = mod or frame, mod
             if mod in self.syms and self.syms[mod][0]:
@@ -143,8 +293,18 @@ class Names:
             r = self.cache[frame] = (key, obj, mod, cat, sym)
         return r
 
-    def blocked(self, leaf):
-        return bool(self.block.search(leaf[4])) and bool(self.system.search(leaf[2]))
+    def blocked(self, named):
+        """a sample whose thread waits in the system: its leaf a blocking call (Windows: ntdll's NtWaitFor...), or, in a
+        Linux library (libc.so.6), any of the library's frames above the first of Hookshot's: libc's futex waits are inner
+        functions it does not export (pthread_cond_wait -> an unexported wait -> syscall), named after a neighbour"""
+        for n in named:
+            if not self.system.search(n[2]):
+                return False
+            if self.block.search(n[4]):
+                return True
+            if not re.search(r"\.so(\.|$)", n[2]):
+                return False
+        return False
 
 
 GUEST = {"starts": [], "rows": []}
@@ -218,6 +378,8 @@ def guest_trust(sym):
 
 OURS = ("game/", "runtime/", "os/", "render/", "tooling/", "unclassified")
 OUR_MODULES = ("hookshot.exe", "hookshot_vk.dll", "hookshot", "hookshot_vk.so")
+MAP_OF = {"hookshot.exe": "hookshot.map", "hookshot_vk.dll": "hookshot_vk.map", "hookshot": "hookshot.map",
+          "hookshot_vk.so": "hookshot_vk.so.map"}
 
 
 def is_ours(cat):
@@ -257,7 +419,7 @@ def analyse(path, names, fps=None, window=None, cands=()):
             continue
         leaf = named[0]
         c["thread_all"][thread] += 1
-        if names.blocked(leaf):
+        if names.blocked(named):
             c["blocked_in"][(thread, wait_key(named))] += 1
             continue
         c["thread_cpu"][thread] += 1
@@ -620,9 +782,8 @@ def main():
     if not runs:
         raise SystemExit("no runs")
     if not any(m in names.syms and names.syms[m][0] for m in OUR_MODULES):
-        # (a Linux capture names hookshot / hookshot_vk.so, whose ELF maps this script does not read yet)
-        raise SystemExit("no linker map of hookshot.exe or hookshot_vk.dll in --maps: cpu_report.py reads Windows captures "
-                         "with lld-link maps only")
+        raise SystemExit("no linker map in --maps: the Windows build's hookshot.map / hookshot_vk.map (lld-link) or the Linux "
+                         "build's hookshot.map / hookshot_vk.so.map (lld)")
 
     def share(run, view, key):   # (% of one core)
         return 100.0 * run["c"][view][key] / run["inst"] if run["inst"] else 0.0
