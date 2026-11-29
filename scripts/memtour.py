@@ -172,6 +172,9 @@ class Tour:
                 r = self.request("teleport", to=d, timeout=15)
             except self.ctl.Failed as e:
                 self.mark("teleport_error", f"{d} {e}")
+                if "has no map for the" in str(e):
+                    # (an adult-only destination from a child's save, or the reverse: asking again cannot change it)
+                    break
                 if "event is playing" in str(e):
                     # a text box (the owl, a first visit's words) waits for A, not for time
                     try:

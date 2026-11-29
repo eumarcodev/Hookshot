@@ -165,6 +165,23 @@ class Touring(unittest.TestCase):
         self.assertEqual([d for e, d in marks if e == "teleport_failed"], ["7", "8"])
         self.assertNotIn("dwell", [e for e, _ in marks])
 
+    def test_a_destination_with_no_map_for_this_age_is_not_asked_again(self):
+        class NoMap(Bridge):
+            def request(self, cmd, **args):
+                if cmd == "teleport" and args.get("to") == 16:
+                    self.requests.append((cmd, args))
+                    return {"ok": False, "error": "refused",
+                            "message": "the game refused the teleport: this destination has no map for the child"}
+                return super().request(cmd, **args)
+        clock, marks = Clock(), []
+        b = NoMap(clock, loaded_after=0)
+        t = mt.Tour(ctl, b, lambda e, d="": marks.append((e, str(d))), clock, sleep=lambda s: None)
+        t.run([16, 7], dwell=0, laps=1, settle=0)
+        self.assertEqual(sum(1 for c, a in b.requests if c == "teleport" and a.get("to") == 16), 1)
+        self.assertEqual(b.presses, 0)
+        self.assertEqual([d for e, d in marks if e == "teleport_failed"], ["16"])
+        self.assertEqual([d for e, d in marks if e == "teleport"], ["0:7:Map7"])
+
     def test_a_save_that_never_loads_stops_the_tour(self):
         t, b, marks = self.tour(loaded_after=10 ** 9)
         with self.assertRaises(ctl.Failed) as cm:
