@@ -28,6 +28,9 @@ DRIVER = r'''#include <windows.h>
 #include <stdlib.h>
 #include <time.h>
 void hos_log(const char *fmt, ...) { va_list a; va_start(a, fmt); vfprintf(stderr, fmt, a); va_end(a); fputc('\n', stderr); }
+/* (host/audio_output_devices.c's, which hos_sdl.c asks for the chosen output; the real one needs the options file's path:
+   no output chosen, the default device, which is the one this check reopens) */
+void hos_audio_output_preference(char *id, int capacity, unsigned *generation) { (void)generation; if (id && capacity > 0) id[0] = 0; }
 
 static int played(WAVEHDR *h) {   /* (the device's callback took the block within 2 s) */
     for (int i = 0; i < 400; i++) {

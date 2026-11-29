@@ -41,6 +41,7 @@ command line (--exact).
 """
 import argparse
 import ast
+import atexit
 import concurrent.futures
 import importlib.util
 import itertools
@@ -86,8 +87,14 @@ def which(*names):
     return None
 
 
-def header_dir(env, cpm_name, probe):
-    """A headers folder: the environment variable, else the CPM cache nx2/build.py reads (RX_CPM, build-linux/deps/cpm)"""
+SYSTEM_INCLUDE = ("/usr/include", "/usr/local/include")   # (where a Linux distribution's packages put them)
+
+
+def header_dir(env, cpm_name, probe, folders):
+    """A headers folder: the environment variable, else the CPM cache nx2/build.py reads (RX_CPM, build-linux/deps/cpm), else
+    the system's (a Linux package: vulkan-headers, spirv-headers). The system's comes as a folder of its own holding links to
+    the headers' folders alone (folders): a check that passes /usr/include itself as -I or -isystem moves the system's
+    include folder ahead of the C++ library's, whose #include_next <stdlib.h> then finds nothing"""
     if os.environ.get(env):
         return os.environ[env]
     for cpm in (os.environ.get("RX_CPM"), os.path.join(ROOT, "build-linux", "deps", "cpm")):
@@ -96,6 +103,16 @@ def header_dir(env, cpm_name, probe):
             inc = os.path.join(d, sorted(os.listdir(d))[-1], "include")
             if os.path.exists(os.path.join(inc, probe)):
                 return inc
+    if os.name == "nt":
+        return None
+    for base in SYSTEM_INCLUDE:
+        if os.path.exists(os.path.join(base, probe)):
+            shim = tempfile.mkdtemp(prefix="run-all-%s-" % cpm_name)
+            atexit.register(shutil.rmtree, shim, True)
+            for name in folders:
+                if os.path.isdir(os.path.join(base, name)):
+                    os.symlink(os.path.join(base, name), os.path.join(shim, name))
+            return shim
     return None
 
 
@@ -129,8 +146,10 @@ def bundled_mingw():
 def find_tools():
     return {
         "dav1d": None if WINDOWS else dav1d_prefix(),
-        "spirv_headers": header_dir("HOOKSHOT_SPIRV_HEADERS", "spirv-headers", os.path.join("spirv", "unified1", "spirv.h")),
-        "vulkan_headers": header_dir("HOOKSHOT_VULKAN_HEADERS", "vulkanheaders", os.path.join("vulkan", "vulkan.h")),
+        "spirv_headers": header_dir("HOOKSHOT_SPIRV_HEADERS", "spirv-headers", os.path.join("spirv", "unified1", "spirv.h"),
+                                    ("spirv",)),
+        "vulkan_headers": header_dir("HOOKSHOT_VULKAN_HEADERS", "vulkanheaders", os.path.join("vulkan", "vulkan.h"),
+                                     ("vulkan", "vk_video")),
         "spirv_val": which("spirv-val"),
         "glslang": which("glslangValidator", "glslang"),
         "dotnet": which("dotnet"),
