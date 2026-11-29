@@ -869,14 +869,14 @@ void the_prepare_bridge_reads_in_the_functions_order() {
     rt.put<uint8_t>(block + 0x62, 3);
 
     rt.put<uint64_t>(entry, 1);
-    rt.put<uint64_t>(entry + 8, 0x1234);
+    rt.put<uint64_t>(entry + 8, 0x1240);
     rt.put<uint8_t>(drawable + 0x58, 4);
     rt.put<uint8_t>(block + 0x59, 4);
     rt.put<uint32_t>(block + 0x5c, 0x9);
     rt.put<uint64_t>(drawable + 0x70, state);
     rt.put<uint32_t>(state + 0x154, 77);
     rt.put<uint32_t>(block + 0x98, 77);
-    rt.put<uint64_t>(block + 0xd8, 0x1234);
+    rt.put<uint64_t>(block + 0xd8, 0x1240);
     rt.put<uint16_t>(block + 0xb0, 0x0f);
     rt.put<uint16_t>(drawable + 0x14, 0x03);
     rt.put<uint16_t>(block + 0xb2, 0xfc);
@@ -893,7 +893,7 @@ void the_prepare_bridge_reads_in_the_functions_order() {
     gfx::PrepareHandles at;
     pb.read(block, drawable, in, at);
     CHECK(in.material && in.mode_bits == 9 && in.material_state == 77 && in.applied_material_state == 77);
-    CHECK(in.program == 0x1234 && in.pending == 0x0f && in.drawable_mask == 0x03 && in.applied_mask == 0xfc);
+    CHECK(in.program == 0x1240 && in.pending == 0x0f && in.drawable_mask == 0x03 && in.applied_mask == 0xfc);
     CHECK(!in.view_blocks && in.list_flags == 3 && !in.inline_switch && in.cluster == 0);
     CHECK(at.command_buffer == cb && at.command_list == entry + 0x10 + 2 * 16);
     const gfx::PrepareOutputs out = gfx::Prepare::decide(in);
@@ -908,7 +908,7 @@ void the_prepare_bridge_reads_in_the_functions_order() {
     CHECK(rt.get<uint16_t>(block + 0xb2) == 0x0c && rt.get<uint8_t>(cb + 0x10) == 1 && rt.writes.size() == 2);
 
     // (another program: its parts read, the block's copies; the textures' part not read under mode bit 15)
-    const uint64_t program = 0x1234, part0 = 0xb00000, part1 = 0xb10000, part2 = 0xb20000;
+    const uint64_t program = 0x1240, part0 = 0xb00000, part1 = 0xb10000, part2 = 0xb20000;
     rt.put<uint64_t>(block + 0xd8, 0x9999);
     rt.put<uint64_t>(block + 0xd0, 0x7777);
     rt.put<uint16_t>(block + 0xb0, 0);   // (no pending bits: the new id clears the applied ones)
@@ -952,7 +952,7 @@ void the_prepare_bridge_reads_in_the_functions_order() {
     pb.read(block, drawable, in, at);
     CHECK(in.interface_id[2] == 0 && in.texture_mask == 0);
     rt.put<uint32_t>(block + 0x5c, 0x9);
-    rt.put<uint64_t>(block + 0xd8, 0x1234);
+    rt.put<uint64_t>(block + 0xd8, 0x1240);
     // (the per-drawable blocks' table present and the entry changed with a binding: left)
     rt.put<uint64_t>(material + 0x518, 0xdead);
     rt.put<uint8_t>(drawable + 0x5a, 5);

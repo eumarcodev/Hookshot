@@ -198,7 +198,12 @@ static std::vector<Texture*> make(int n) {
     }
     return v;
 }
-static bool kept(Texture* t) { return textures.count(t->gpu) && !destroyed.count(t); }
+// (a texture the pass evicted is freed with its entry: found by its pointer, never read through it)
+static bool kept(Texture* t) {
+    for (const auto& e : textures)
+        if (e.second.get() == t) return !destroyed.count(t);
+    return false;
+}
 
 static int case_begin() {
     CHECK(readback_begin(), "the first read-back did not begin");

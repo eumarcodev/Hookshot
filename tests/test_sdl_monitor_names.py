@@ -37,7 +37,7 @@ static const char *get_name(uint32_t id){return labels[(version==3?id==9:id==1) 
 static uint32_t hos_sdl_window_display(void *w){(void)w;return version==3?9:1;}
 static void hos_sdl_free(void *p){CHECK(p==ids);frees++;}
 static int hos_monitor_copy_id(char *dst,size_t cap,const char *src){size_t n=strlen(src);if(n>=cap)return 0;memcpy(dst,src,n+1);return 1;}
-static const void *get_mode3(uint32_t id){(void)id;static struct {uint32_t a,b;int w,h;float scale;} mode={0,0,1920,1080,1};return &mode;}
+static const uint8_t *get_mode3(uint32_t id){(void)id;static struct {uint32_t a,b;int w,h;float scale;} mode={0,0,1920,1080,1};return (const uint8_t *)&mode;}   /* (as hos_sdl.c calls it: SDL3's const SDL_DisplayMode *) */
 static int get_mode2(int id,void *ptr){(void)id;struct {uint32_t format;int w,h,refresh;void *data;} mode={0,1920,1080,60,NULL};memcpy(ptr,&mode,sizeof mode);return 0;}
 '''
 

@@ -140,14 +140,17 @@ mkwvk::PageMarks<kPages, kChunkPages> wb_ever;   // (invalidate_quick's marks: w
 @CAPTURE@;
 uint64_t completed_now = 0;
 uint64_t vk_timeline_completed() { return completed_now; }
-struct Host { uint8_t* guest_base() { return nullptr; } } the_host;
+// (a guest window's base that is never read through: guarded_copy below turns a pointer into its page again. Not null:
+// late_fix_build adds the page's offset to it, and an offset added to a null pointer is undefined, UBSan's report)
+uint8_t* const kGuestBase = (uint8_t*)(uintptr_t)0x100000000000ull;
+struct Host { uint8_t* guest_base() { return kGuestBase; } } the_host;
 Host* host = &the_host;
 std::vector<uint64_t> copied_pages;   // (the pages late_fix_build copied again from guest memory)
 int flushes = 0, invalidates = 0;
 std::map<uint64_t, uint8_t*> guest_data;   // (a test's guest memory: page -> its 4096 bytes; a page not here is only noted)
 bool guarded_copy(void* dst, const void* src, size_t n) {
     CHECK(n == 4096);
-    const uint64_t page = (uint64_t)(uintptr_t)src >> kPageShift;
+    const uint64_t page = ((uint64_t)(uintptr_t)src - (uint64_t)(uintptr_t)kGuestBase) >> kPageShift;
     copied_pages.push_back(page);
     if (const auto it = guest_data.find(page); it != guest_data.end()) std::memcpy(dst, it->second, n);
     return true;
